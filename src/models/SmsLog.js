@@ -3,8 +3,9 @@ import mongoose from "mongoose";
 const smsLogSchema = new mongoose.Schema({
   to: { type: String, required: true },
   message: { type: String, required: true },
-  provider: { type: String, enum: ["smsconnect","esms","simulated"], default: "simulated" },
+  provider: { type: String, enum: ["smsconnect","esms","beem","simulated"], default: "simulated" },
   status: { type: String, enum: ["sent","failed","simulated"], default: "simulated" },
+  creditSms: { type: mongoose.Schema.Types.ObjectId, ref: "CreditSms" },
   cost: { type: Number, default: 0 },
   balance: { type: String },
   providerMessageId: { type: String },

@@ -4,6 +4,8 @@ import Log from "../models/Log.js";
 import Counter from "../models/Counter.js";
 import Payment from "../models/Payment.js";
 import { notifyShopOwner } from "../utils/shopNotifier.js";
+import { paymentDedupeKey, reminderDedupeKey, sendCreditSmsForLoan, sendCreditSmsOnce, serializeCreditSms } from "../utils/creditSms.js";
+import { auditFromReq, logAudit } from "../utils/audit.js";
 
 const generateLoanId = async () => {
   const counter = await Counter.findOneAndUpdate(
@@ -13,6 +15,15 @@ const generateLoanId = async () => {
   );
   // first call gives 1001, second 1002, etc.
   return `L-${counter.seq}`;
+};
+
+const generateTransactionId = async () => {
+  const counter = await Counter.findOneAndUpdate(
+    { _id: "transactionId" },
+    { $inc: { seq: 1 } },
+    { upsert: true, new: true }
+  );
+  return `TXN-${counter.seq}`;
 };
 
 export const getLoans = async (req, res) => {
@@ -28,6 +39,7 @@ export const getLoans = async (req, res) => {
   if (search) {
     q.$or = [
       { loanId: { $regex: search, $options: "i" } },
+      { transactionId: { $regex: search, $options: "i" } },
       { items: { $regex: search, $options: "i" } },
     ];
   }
@@ -77,11 +89,14 @@ export const createLoan = async (req, res) => {
   const principal = valid.reduce((a,it)=> a + Number(it.qty)*Number(it.price), 0);
   const itemsStr = valid.map(it=> `${it.qty}× ${it.name.trim()} — ${Number(it.price).toLocaleString()} RWF`).join(", ");
   const loanId = await generateLoanId();
+  const transactionId = await generateTransactionId();
   const due = new Date(dueDate);
   const status = due < new Date() ? "Overdue" : "Pending";
   const mappedItems = valid.map(it=>({ name: it.name.trim(), qty: Number(it.qty), price: Number(it.price) }));
+  const customerName = `${cust.firstName} ${cust.lastName}`.trim();
   const loan = await Loan.create({
     loanId,
+    transactionId,
     customer: cust._id,
     items: itemsStr,
     lineItems: mappedItems,
@@ -89,6 +104,8 @@ export const createLoan = async (req, res) => {
     remaining: principal,
     status,
     dueDate: due,
+    transactionDate: new Date(),
+    source: "manual",
     createdBy: req.user._id,
     history: [{
       type: "created",
@@ -99,12 +116,21 @@ export const createLoan = async (req, res) => {
       newPrincipal: principal,
       previousDueDate: null,
       newDueDate: due,
-      note: `Loan created with ${mappedItems.length} items`,
+      note: `Loan created with ${mappedItems.length} items (${transactionId})`,
       createdBy: req.user._id,
     }]
   });
-  await Log.create({ type:"loan", customerName:`${cust.firstName} ${cust.lastName}`, amount: principal, loanId, loan: loan._id, customer: cust._id });
-  await notifyShopOwner({ type:"loan", customerName:`${cust.firstName} ${cust.lastName}`, amount: principal, loanId, loanDbId: loan._id, customerId: cust._id, ownerId: req.user._id, details: `Items: ${itemsStr} Due: ${due.toISOString().slice(0,10)}` });
+  await Log.create({ type:"loan", customerName, amount: principal, loanId, loan: loan._id, customer: cust._id });
+  await auditFromReq(req, { action: "credit.created", entityType: "Loan", entityId: loan._id, details: { loanId, transactionId, customerId: cust._id, customerName, principal, source: "manual", itemCount: mappedItems.length, dueDate: due.toISOString().slice(0,10) } });
+  // Admin notifications go out here; the single customer confirmation is sent through the
+  // deduplicated creditSms service in the selected language.
+  await notifyShopOwner({ type:"loan", customerName, amount: principal, loanId, loanDbId: loan._id, customerId: cust._id, ownerId: req.user._id, details: `Items: ${itemsStr} Due: ${due.toISOString().slice(0,10)} Transaction: ${transactionId}`, skipCustomerSms: true });
+  try {
+    await sendCreditSmsForLoan({ loan, customer: cust, language: req.body?.language, actor: req.user });
+  } catch (error) {
+    console.warn("Manual credit SMS failed:", error.message);
+    await logAudit({ actor: req.user, action: "sms.error", entityType: "Loan", entityId: loan._id, details: { error: error.message } });
+  }
   const populated = await loan.populate("customer");
   res.status(201).json(populated);
 };
@@ -117,13 +143,36 @@ export const collectPayment = async (req, res) => {
   if (!amt || amt <=0) return res.status(400).json({message:"Invalid amount"});
   if (amt > loan.remaining) return res.status(400).json({message:"Amount exceeds remaining balance"});
   const principalBefore = loan.principal;
+  const paymentStatusBefore = loan.remaining === 0 ? "Paid" : loan.remaining < loan.principal ? "Partially Paid" : "Unpaid";
   loan.remaining -= amt;
   if (loan.remaining === 0) loan.status = "Paid";
   await loan.save();
   const payment = await Payment.create({ loan: loan._id, loanId: loan.loanId, customer: loan.customer._id, amount: amt, remainingAfter: loan.remaining, principalBefore, createdBy: req.user._id });
-  await Log.create({ type:"payment", customerName:`${loan.customer.firstName} ${loan.customer.lastName}`, amount: amt, loanId: loan.loanId, loan: loan._id, customer: loan.customer._id });
-  await notifyShopOwner({ type:"payment", customerName:`${loan.customer.firstName} ${loan.customer.lastName}`, amount: amt, loanId: loan.loanId, loanDbId: loan._id, customerId: loan.customer._id, ownerId: req.user._id, details: `Paid ${amt} RWF Remaining: ${loan.remaining} RWF` });
-  res.json({ loan, payment });
+  const customerName = `${loan.customer.firstName} ${loan.customer.lastName}`.trim();
+  await Log.create({ type:"payment", customerName, amount: amt, loanId: loan.loanId, loan: loan._id, customer: loan.customer._id });
+  await auditFromReq(req, {
+    action: "payment.recorded", entityType: "Payment", entityId: payment._id,
+    details: { loanId: loan.loanId, transactionId: loan.transactionId || "", customerId: loan.customer._id, customerName, amount: amt, remainingAfter: loan.remaining, paymentStatusBefore, paymentStatusAfter: loan.paymentStatus },
+  });
+  await notifyShopOwner({ type:"payment", customerName, amount: amt, loanId: loan.loanId, loanDbId: loan._id, customerId: loan.customer._id, ownerId: req.user._id, details: `Paid ${amt} RWF Remaining: ${loan.remaining} RWF`, skipCustomerSms: true });
+  let smsRecord = null;
+  try {
+    const smsResult = await sendCreditSmsOnce({
+      purpose: "payment",
+      dedupeKey: paymentDedupeKey(payment),
+      customer: loan.customer,
+      loan,
+      payment,
+      amount: amt,
+      language: req.body?.language,
+      actor: req.user,
+    });
+    smsRecord = smsResult.record;
+  } catch (error) {
+    console.warn("Payment SMS failed:", error.message);
+    await logAudit({ actor: req.user, action: "sms.error", entityType: "Payment", entityId: payment._id, details: { error: error.message } });
+  }
+  res.json({ loan, payment, sms: serializeCreditSms(smsRecord) });
 };
 
 export const getPaymentHistory = async (req, res) => {
@@ -321,33 +370,63 @@ export const sendReminder = async (req, res) => {
   if (loan.remaining === 0) return res.status(400).json({ message: "Loan already paid" });
   const daysLeft = Math.ceil((new Date(loan.dueDate) - new Date()) / (1000 * 60 * 60 * 24));
   const daysOverdue = daysLeft < 0 ? Math.ceil((Date.now() - new Date(loan.dueDate)) / (1000 * 60 * 60 * 24)) : 0;
+  const dueStr = new Date(loan.dueDate).toISOString().slice(0, 10);
   const detail = loan.status === "Overdue"
-    ? `Manual 3-day reminder — Overdue ${daysOverdue} days, Remaining: ${loan.remaining} RWF. Due was ${new Date(loan.dueDate).toISOString().slice(0,10)} — Click to view/pay.`
-    : `Manual 3-day reminder — Due in ${daysLeft} day(s) on ${new Date(loan.dueDate).toISOString().slice(0,10)}, Remaining: ${loan.remaining} RWF. Tap to view/pay.`;
+    ? `Manual 3-day reminder — Overdue ${daysOverdue} days, Remaining: ${loan.remaining} RWF. Due was ${dueStr} — Click to view/pay.`
+    : `Manual 3-day reminder — Due in ${daysLeft} day(s) on ${dueStr}, Remaining: ${loan.remaining} RWF. Tap to view/pay.`;
+  const customerName = loan.customer ? `${loan.customer.firstName} ${loan.customer.lastName}`.trim() : "Customer";
   let notifyRes = null;
   try {
     notifyRes = await notifyShopOwner({
       type: "reminder",
-      customerName: loan.customer ? `${loan.customer.firstName} ${loan.customer.lastName}` : "Customer",
+      customerName,
       amount: loan.remaining,
       loanId: loan.loanId,
       loanDbId: loan._id,
       customerId: loan.customer?._id,
       ownerId: req.user._id,
       details: detail,
+      skipCustomerSms: true,
     });
   } catch (e) {
-    console.warn("manual reminder failed", loan.loanId, e.message);
-    return res.status(502).json({ success: false, message: `Reminder failed: ${e.message}`, loanId: loan.loanId });
+    console.warn("manual reminder admin notification failed", loan.loanId, e.message);
   }
+
+  // Customer reminder goes through the idempotent SMS service: one reminder per loan per day,
+  // selectable language, delivery status stored for the UI/audit trail.
+  let smsResult = null;
+  let smsError = "";
+  try {
+    smsResult = await sendCreditSmsOnce({
+      purpose: "reminder",
+      dedupeKey: reminderDedupeKey(loan),
+      customer: loan.customer,
+      loan,
+      language: req.body?.language,
+      overdue: loan.status === "Overdue" || new Date(loan.dueDate) < new Date(),
+      actor: req.user,
+    });
+  } catch (e) {
+    smsError = e.message || "Reminder SMS failed";
+    console.warn("manual reminder SMS failed", loan.loanId, smsError);
+    await logAudit({ actor: req.user, action: "sms.error", entityType: "Loan", entityId: loan._id, details: { purpose: "reminder", error: smsError } });
+  }
+
   // Report the REAL delivery outcome per recipient (never claim "sent" on failure).
   const shopR = notifyRes?.shopSmsRes;
-  const custR = notifyRes?.custRes;
-  const shopStatus = !shopR ? "failed" : shopR.success ? "sent" : shopR.simulated ? "simulated" : "failed";
+  const customerRecord = smsResult?.record || null;
+  const shopStatus = !notifyRes ? "failed" : !shopR ? "failed" : shopR.success ? "sent" : shopR.simulated ? "simulated" : "failed";
   const custStatus = !loan.customer?.phone
     ? "skipped-no-phone"
-    : !custR ? "skipped" : custR.success ? "sent" : custR.simulated ? "simulated" : "failed";
-  const ok = notifyRes?.smsSuccess === true;
+    : !customerRecord
+      ? "failed"
+      : customerRecord.status === "skipped"
+        ? "skipped-no-phone"
+        : customerRecord.status;
+  const shopOk = shopStatus === "sent" || shopStatus === "simulated";
+  const custOk = custStatus === "sent" || custStatus === "simulated";
+  const ok = shopOk && custOk;
+  const duplicate = !!smsResult?.duplicate;
   if (ok) {
     loan.lastReminderAt = new Date();
     if (loan.status === "Overdue") loan.lastOverdueNotifiedAt = new Date();
@@ -357,12 +436,21 @@ export const sendReminder = async (req, res) => {
   }
   return res.status(ok ? 200 : 502).json({
     success: ok,
-    message: ok ? "Reminder sent to customer and admin" : "Reminder failed — see sms detail (timestamps untouched, auto-cron will retry)",
+    duplicate,
+    message: ok
+      ? (duplicate ? "Reminder already sent today — no duplicate SMS was sent" : "Reminder sent to customer and admin")
+      : "Reminder failed — see sms detail (timestamps untouched, auto-cron will retry)",
     loanId: loan.loanId,
     sms: {
-      simulated: !!notifyRes?.simulated,
+      simulated: !!(notifyRes?.simulated || customerRecord?.status === "simulated"),
       shop: { status: shopStatus, to: Array.isArray(shopR?.to) ? shopR.to.join(",") : shopR?.to, text: notifyRes?.smsTextShop, error: shopR?.error },
-      customer: { status: custStatus, to: loan.customer?.phone || null, text: notifyRes?.smsTextCustomer, error: custR?.error },
+      customer: {
+        status: custStatus,
+        to: customerRecord?.to || loan.customer?.phone || null,
+        text: customerRecord?.message || "",
+        error: customerRecord?.error || (smsError || undefined),
+        recordId: customerRecord?._id || null,
+      },
     },
   });
 };
@@ -377,6 +465,7 @@ export const addItemsToLoan = async (req, res) => {
   let added = 0;
   const previousPrincipal = loan.principal;
   const previousDueDate = loan.dueDate;
+  if (!loan.transactionId) loan.transactionId = await generateTransactionId();
   let newLineItems = [];
   if(valid.length){
     added = valid.reduce((a,it)=> a + Number(it.qty)*Number(it.price), 0);
@@ -428,12 +517,23 @@ export const addItemsToLoan = async (req, res) => {
     });
   }
   await loan.save();
+  const customerName = `${loan.customer.firstName} ${loan.customer.lastName}`.trim();
+  await auditFromReq(req, {
+    action: "credit.updated", entityType: "Loan", entityId: loan._id,
+    details: {
+      loanId: loan.loanId, transactionId: loan.transactionId || "", customerId: loan.customer._id,
+      addedAmount: added, previousPrincipal, newPrincipal: loan.principal, remaining: loan.remaining,
+      paymentStatus: loan.paymentStatus, itemsAdded: valid.length, dueDateChanged,
+      previousDueDate: previousDueDate ? new Date(previousDueDate).toISOString().slice(0, 10) : null,
+      newDueDate: loan.dueDate ? new Date(loan.dueDate).toISOString().slice(0, 10) : null,
+    },
+  });
   if(added>0){
-    await Log.create({ type:"loan", customerName:`${loan.customer.firstName} ${loan.customer.lastName}`, amount: added, loanId: loan.loanId, loan: loan._id, customer: loan.customer._id });
-    await notifyShopOwner({ type:"add_items", customerName:`${loan.customer.firstName} ${loan.customer.lastName}`, amount: added, loanId: loan.loanId, loanDbId: loan._id, customerId: loan.customer._id, ownerId: req.user._id, details: `Added ${added} RWF New total: ${loan.principal} RWF New due: ${loan.dueDate.toISOString().slice(0,10)}` });
+    await Log.create({ type:"loan", customerName, amount: added, loanId: loan.loanId, loan: loan._id, customer: loan.customer._id });
+    await notifyShopOwner({ type:"add_items", customerName, amount: added, loanId: loan.loanId, loanDbId: loan._id, customerId: loan.customer._id, ownerId: req.user._id, details: `Added ${added} RWF New total: ${loan.principal} RWF New due: ${loan.dueDate.toISOString().slice(0,10)}` });
   } else if(dueDate){
-    await notifyShopOwner({ type:"overdue", customerName:`${loan.customer.firstName} ${loan.customer.lastName}`, amount: loan.remaining, loanId: loan.loanId, loanDbId: loan._id, customerId: loan.customer._id, ownerId: req.user._id, details: `Due date extended to ${loan.dueDate.toISOString().slice(0,10)} Remaining: ${loan.remaining} RWF` });
+    await notifyShopOwner({ type:"overdue", customerName, amount: loan.remaining, loanId: loan.loanId, loanDbId: loan._id, customerId: loan.customer._id, ownerId: req.user._id, details: `Due date extended to ${loan.dueDate.toISOString().slice(0,10)} Remaining: ${loan.remaining} RWF` });
   }
   const populated = await loan.populate("customer");
-  res.json({ loan: populated, added, newDueDate: loan.dueDate, newTotal: loan.principal, remaining: loan.remaining });
+  res.json({ loan: populated, added, newDueDate: loan.dueDate, newTotal: loan.principal, remaining: loan.remaining, paymentStatus: loan.paymentStatus });
 };

@@ -1,5 +1,13 @@
 /**
- * SMS Providers - eSMS Africa & SMSConnect Rwanda
+ * SMS Providers - Beem Africa, eSMS Africa & SMSConnect Rwanda
+ *
+ * Beem Africa (https://beem.africa):
+ *   Env: BEEM_API_KEY + BEEM_SECRET_KEY (+ optional BEEM_SENDER_ID, BEEM_API_URL)
+ *   Endpoint: POST https://apisms.beem.africa/v1/send
+ *     Header: Authorization: Basic base64(API_KEY:SECRET_KEY)
+ *     Body: { source_addr, schedule_time: "", encoding: "0", message,
+ *             recipients: [{ recipient_id: "1", dest_addr: "250788123456" }] }
+ *   Used first when both key + secret are configured.
  *
  * eSMS Africa:
  *   Docs: https://docs.esmsafrica.io/docs/api-reference/messages
@@ -12,7 +20,7 @@
  *   Endpoint: POST https://smsconnect.tech/api/v1/sms/send
  *     Body: { recipient: "250788123456", message: "text", sender_id: "MyBrand" }
  *     Header: Authorization: Bearer <SMSCONNECT_API_KEY> + X-API-SECRET: <SMSCONNECT_API_SECRET>
- *   If SMSCONNECT_API_KEY set, it is used first. Else fallback to ESMS.
+ *   Provider order: Beem -> SMSConnect -> ESMS -> simulated.
  *   If neither set, simulated mode (console only).
  */
 
@@ -56,6 +64,15 @@ const sanitizeSenderId = (senderId) => {
 
 const isNewApiUrl = (url) => url.includes("/api/messages/send") || url.includes("sms.esmsafrica.io");
 
+const logBeemFailure = ({ formatted, finalText, status, raw, type, loan, customer, data }) => {
+  formatted.forEach((recipient) => {
+    SmsLog.create({
+      to: recipient, message: finalText.slice(0, 500), provider: "beem", status: "failed",
+      providerMessageId: "", type, loan, customer, error: raw.slice(0, 400), raw: data,
+    }).catch(() => {});
+  });
+};
+
 const buildPayload = (url, to, text, senderId) => {
   const sender = sanitizeSenderId(senderId);
   if (isNewApiUrl(url)) {
@@ -79,12 +96,56 @@ export const sendSMS = async ({ to, message, text, senderId, type = "loan", loan
     return { simulated: true, error: "no valid recipients" };
   }
 
-  // Provider priority: SMSConnect (Rwanda) -> eSMS Africa -> simulated
+  // Provider priority: Beem Africa -> SMSConnect (Rwanda) -> eSMS Africa -> simulated
+  const beemKey = process.env.BEEM_API_KEY;
+  const beemSecret = process.env.BEEM_SECRET_KEY;
   const smsConnectKey = process.env.SMSCONNECT_API_KEY;
   const smsConnectSecret = process.env.SMSCONNECT_API_SECRET;
   const esmsKey = process.env.ESMS_API_KEY || process.env.SMS_API_KEY;
 
-  // Try SMSConnect first if configured
+  if (beemKey && beemSecret) {
+    const sender = sanitizeSenderId(senderId || process.env.BEEM_SENDER_ID || process.env.SMSCONNECT_SENDER_ID || process.env.SMS_SENDER_ID || "MusiRamu");
+    const apiUrl = process.env.BEEM_API_URL || "https://apisms.beem.africa/v1/send";
+    const auth = Buffer.from(`${beemKey}:${beemSecret}`).toString("base64");
+    const body = {
+      source_addr: sender,
+      schedule_time: "",
+      encoding: "0",
+      message: finalText,
+      recipients: formatted.map((recipient, index) => ({ recipient_id: String(index + 1), dest_addr: recipient.replace(/^\+/, "") })),
+    };
+    console.log(`\n📱 [SMS via Beem] To: ${formatted.join(", ")}\nText: ${finalText.slice(0, 160)}${finalText.length > 160 ? "..." : ""}\nSender: ${sender} | URL: ${apiUrl}\n`);
+    try {
+      const response = await axios.post(apiUrl, body, {
+        headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json", Accept: "application/json" },
+        timeout: 15000,
+      });
+      const data = response.data || {};
+      const providerMessageId = String(data.request_id ?? data.message_id ?? data.data?.request_id ?? data.id ?? "");
+      console.log(`✅ Beem sent to ${formatted.join(", ")} | request_id=${providerMessageId || "n/a"} | ${JSON.stringify(data).slice(0, 300)}`);
+      const results = formatted.map((recipient) => ({ to: recipient, success: true, provider: "beem", data }));
+      const balance = String(data.credit_balance ?? data.balance ?? "");
+      results.forEach((r) => {
+        SmsLog.create({
+          to: r.to, message: finalText.slice(0, 500), provider: "beem", status: "sent",
+          balance, providerMessageId, type, loan, customer, raw: data,
+        }).catch(() => {});
+      });
+      return { success: true, provider: "beem", to: formatted, results, data };
+    } catch (error) {
+      const status = error.response?.status;
+      const raw = error.response?.data ? JSON.stringify(error.response.data) : error.message;
+      const friendly = `Beem ${status || "error"}: ${raw.slice(0, 300)}`;
+      console.warn(`⚠️  Beem failed ${status || ""}:`, raw.slice(0, 600));
+      logBeemFailure({ formatted, finalText, status, raw, type, loan, customer, data: error.response?.data });
+      return {
+        success: false, provider: "beem", to: formatted, error: friendly,
+        results: formatted.map((recipient) => ({ to: recipient, success: false, provider: "beem", status, error: raw.slice(0, 400), data: error.response?.data })),
+      };
+    }
+  }
+
+  // Try SMSConnect next if configured
   if (smsConnectKey) {
     if (!smsConnectSecret) {
       console.warn("⚠️  SMSConnect: SMSCONNECT_API_SECRET missing — need both key and secret. Check https://smsconnect.tech/docs#authentication");
@@ -150,7 +211,7 @@ export const sendSMS = async ({ to, message, text, senderId, type = "loan", loan
   console.log(`\n📱 [SMS via eSMS axios] To: ${formatted.join(", ")}\nText: ${finalText.slice(0, 160)}${finalText.length > 160 ? "..." : ""}\nSender: ${sender} | URL: ${apiUrl}\n`);
 
   if (!apiKey) {
-    console.log("📱 [SMS SIMULATED] No SMS API key (SMSCONNECT_API_KEY or ESMS_API_KEY) - logged to console only. Get SMSConnect at https://smsconnect.tech/docs or eSMS at https://auth.esmsafrica.io/register?service=sms");
+    console.log("📱 [SMS SIMULATED] No SMS provider credentials (BEEM_API_KEY/BEEM_SECRET_KEY, SMSCONNECT_API_KEY/SMSCONNECT_API_SECRET or ESMS_API_KEY) - logged to console only.");
     formatted.forEach(to => {
       SmsLog.create({ to, message: finalText.slice(0,500), provider: "simulated", status: "simulated", type, loan, customer, raw: { simulated:true } }).catch(()=>{});
     });

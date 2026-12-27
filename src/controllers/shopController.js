@@ -11,7 +11,7 @@ export const getShopProfile = async (req, res) => {
 };
 
 export const updateShopProfile = async (req, res) => {
-  const { shopName, currency, phone, smsPhone, email, notifications } = req.body;
+  const { shopName, currency, phone, smsPhone, email, notifications, smsLanguage } = req.body;
   let profile = await ShopProfile.findOne({ owner: req.user._id });
   if (!profile) profile = new ShopProfile({ owner: req.user._id });
   if (shopName !== undefined) profile.shopName = shopName;
@@ -28,6 +28,10 @@ export const updateShopProfile = async (req, res) => {
     profile.smsPhone = smsPhone ? String(smsPhone).replace(/\D/g, "") : "";
   }
   if (email !== undefined) profile.email = email;
+  if (smsLanguage !== undefined) {
+    if (!["en", "rw"].includes(smsLanguage)) return res.status(400).json({ message: "SMS language must be 'en' or 'rw'" });
+    profile.smsLanguage = smsLanguage;
+  }
   if (notifications && typeof notifications === "object") {
     profile.notifications = { ...profile.notifications, ...notifications };
   }

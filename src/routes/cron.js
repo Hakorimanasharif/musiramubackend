@@ -55,9 +55,12 @@ router.get("/status", cronAuth, async (req, res) => {
       smsToday,
       lastSms: lastSms.map((s) => ({ at: s.createdAt, type: s.type, to: s.to, status: s.status, provider: s.provider, error: s.error })),
       smsProvider: {
+        beem: !!(process.env.BEEM_API_KEY && process.env.BEEM_SECRET_KEY),
         smsconnect: !!process.env.SMSCONNECT_API_KEY,
         esms: !!(process.env.ESMS_API_KEY || process.env.SMS_API_KEY),
       },
+      aiConfigured: !!(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
+      smsLanguage: shop?.smsLanguage || "rw",
       hint:
         overdueDue === 0
           ? "Nothing to send: no overdue loans past the 24h cutoff (already notified <24h ago, all paid, or smsOnOverdue disabled)."

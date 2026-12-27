@@ -1,7 +1,9 @@
 import Customer from "../models/Customer.js";
 import Loan from "../models/Loan.js";
 import Log from "../models/Log.js";
+import Payment from "../models/Payment.js";
 import { notifyShopOwner } from "../utils/shopNotifier.js";
+import { auditFromReq } from "../utils/audit.js";
 
 export const getCustomers = async (req, res) => {
   const { search = "", page = 1, limit = 20 } = req.query;
@@ -29,7 +31,23 @@ export const getCustomerById = async (req, res) => {
   const customer = await Customer.findById(req.params.id);
   if(!customer) return res.status(404).json({message:"Customer not found"});
   const loans = await Loan.find({ customer: customer._id }).sort({ createdAt: -1 });
-  res.json({ customer, loans });
+  const payments = await Payment.find({ customer: customer._id }).sort({ createdAt: -1 });
+  const totalCredit = loans.reduce((sum, loan) => sum + (Number(loan.principal) || 0), 0);
+  const totalOutstanding = loans.reduce((sum, loan) => sum + (Number(loan.remaining) || 0), 0);
+  const paymentTotal = payments.reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
+  const totalPaid = Math.max(totalCredit - totalOutstanding, paymentTotal);
+  const summary = {
+    totalCredit,
+    totalPaid,
+    totalOutstanding,
+    totalLoans: loans.length,
+    activeLoans: loans.filter((loan) => loan.remaining > 0).length,
+    paymentsCount: payments.length,
+    firstCreditAt: loans.length ? loans[loans.length - 1].createdAt : null,
+    lastCreditAt: loans.length ? loans[0].createdAt : null,
+    lastPaymentAt: payments.length ? payments[0].createdAt : null,
+  };
+  res.json({ customer, loans, payments, summary });
 };
 
 export const createCustomer = async (req, res) => {
@@ -50,8 +68,10 @@ export const createCustomer = async (req, res) => {
     const payload = { firstName: firstName.trim(), lastName: lastName.trim(), phone: phoneDigits, createdBy: req.user._id };
     if(emailNorm) payload.email = emailNorm;
     const customer = await Customer.create(payload);
-    await Log.create({ type:"customer", customerName:`${firstName} ${lastName}`, amount:0, loanId:"NEW", customer: customer._id });
-    await notifyShopOwner({ type:"customer", customerName:`${firstName} ${lastName}`, amount:0, loanId:"NEW", customerId: customer._id, ownerId: req.user._id, details: `Phone: ${phoneDigits}${emailNorm?` Email: ${emailNorm}`:""}` });
+    const fullName = `${firstName.trim()} ${lastName.trim()}`.trim();
+    await Log.create({ type:"customer", customerName: fullName, amount:0, loanId:"NEW", customer: customer._id });
+    await auditFromReq(req, { action: "customer.created", entityType: "Customer", entityId: customer._id, details: { customerName: fullName, phone: phoneDigits, email: emailNorm || null, via: "manual" } });
+    await notifyShopOwner({ type:"customer", customerName: fullName, amount:0, loanId:"NEW", customerId: customer._id, ownerId: req.user._id, details: `Phone: ${phoneDigits}${emailNorm?` Email: ${emailNorm}`:""}` });
     res.status(201).json(customer);
   } catch (e) {
     if(e.code === 11000){

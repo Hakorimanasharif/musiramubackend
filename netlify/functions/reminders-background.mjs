@@ -6,7 +6,10 @@ import { runReminderJob } from "../../src/jobs/reminders.js";
 export const handler = async (event, context) => {
   context.callbackWaitsForEmptyEventLoop = false;
   const secret = process.env.CRON_SECRET;
-  const supplied = event.headers?.["x-cron-secret"] || "";
+  const headers = Object.fromEntries(
+    Object.entries(event.headers || {}).map(([key, value]) => [key.toLowerCase(), value]),
+  );
+  const supplied = String(headers["x-cron-secret"] || "");
   const providedBytes = Buffer.from(supplied);
   const secretBytes = Buffer.from(secret || "");
   if (!secret || providedBytes.length !== secretBytes.length || !crypto.timingSafeEqual(providedBytes, secretBytes)) {

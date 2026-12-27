@@ -16,7 +16,7 @@ const fitSms = (head, link) => {
   return `${head.slice(0, room)}...${tail}`;
 };
 
-export const notifyShopOwner = async ({ type, customerName, amount = 0, loanId = "", loanDbId = null, customerId = null, ownerId, details = "" }) => {
+export const notifyShopOwner = async ({ type, customerName, amount = 0, loanId = "", loanDbId = null, customerId = null, ownerId, details = "", skipCustomerSms = false }) => {
   try {
     let shop = null;
     if (ownerId) shop = await ShopProfile.findOne({ owner: ownerId });
@@ -338,7 +338,10 @@ export const notifyShopOwner = async ({ type, customerName, amount = 0, loanId =
         type, loan: loanDbId, customer: customerId,
       });
       console.log(`📱 Shop SMS result:`, JSON.stringify(shopSmsRes).slice(0,400));
-      const needsCustomerSms = smsRecipientsCustomer.length && ["loan","payment","overdue","add_items","reminder"].includes(type);
+      // skipCustomerSms lets the dedicated creditSms service own the single
+      // customer-facing confirmation (idempotent + selectable language) while
+      // admin notifications/emails still go out here.
+      const needsCustomerSms = !skipCustomerSms && smsRecipientsCustomer.length && ["loan","payment","overdue","add_items","reminder"].includes(type);
       if (needsCustomerSms) {
         custRes = await sendSMS({ to: smsRecipientsCustomer, message: smsTextCustomer, type, loan: loanDbId, customer: customerId });
         console.log(`📱 Customer SMS result:`, JSON.stringify(custRes).slice(0,400));

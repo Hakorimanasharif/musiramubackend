@@ -8,6 +8,8 @@ const shopProfileSchema = new mongoose.Schema({
   // instead of `phone`, without changing the public shop contact.
   smsPhone: { type: String, default: "" },
   email: { type: String, default: "hakorimanasharif12@gmail.com" },
+  // Default language for customer SMS confirmations and reminders.
+  smsLanguage: { type: String, enum: ["en", "rw"], default: "rw" },
   owner: { type: mongoose.Schema.Types.ObjectId, ref: "User", unique: true },
   notifications: {
     smsOnLoan: { type: Boolean, default: true },
